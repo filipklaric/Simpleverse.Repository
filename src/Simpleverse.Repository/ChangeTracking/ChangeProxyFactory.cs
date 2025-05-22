@@ -7,14 +7,37 @@ using System.Reflection.Emit;
 
 namespace Simpleverse.Repository.ChangeTracking
 {
+	/// <summary>
+	/// Factory for creating dynamic proxy types that implement <see cref="IChangeTrack"/>
+	/// to track changes to properties.
+	/// </summary>
 	public static class ChangeProxyFactory
 	{
 		// NOTES
-		// https://sharplab.io/
-		// https://learn.microsoft.com/en-us/dotnet/api/system.reflection.emit.opcodes?view=net//-8.0
+		// Online C# to IL disassembler: https://sharplab.io/
+		// OpCodes documentation: https://learn.microsoft.com/en-us/dotnet/api/system.reflection.emit.opcodes?view=net-8.0
 
 		private static readonly ConcurrentDictionary<Type, Type> _typeCache = new ConcurrentDictionary<Type, Type>();
 
+		/// <summary>
+		/// Creates an instance of a dynamic proxy for the given type <typeparamref name="T"/>.
+		/// The proxy will implement <see cref="IChangeTrack"/> and intercept property setters
+		/// to record changes.
+		/// Generated proxy types are cached for performance.
+		/// </summary>
+		/// <typeparam name="T">The type (interface or class) to proxy.
+		/// If <typeparamref name="T"/> is a class, it must have a parameterless constructor.
+		/// If <typeparamref name="T"/> is an interface, all its properties must be readable and writable.
+		/// If <see cref="Settings.ForceUseOfVirtualProperties"/> is true and <typeparamref name="T"/> is a class, all writable properties must be virtual and not final.
+		/// </typeparam>
+		/// <returns>An instance of the generated proxy type, cast to <typeparamref name="T"/>.</returns>
+		/// <exception cref="NotSupportedException">
+		/// Thrown under several conditions:
+		/// - If <typeparamref name="T"/> is a class without a parameterless constructor.
+		/// - If <typeparamref name="T"/> is an interface and contains any properties that are not readable and writable.
+		/// - If <see cref="Settings.ForceUseOfVirtualProperties"/> is true, and <typeparamref name="T"/> is a class with writable properties that are not virtual or are final.
+		/// - If <typeparamref name="T"/> (or its implemented interfaces) has multiple properties with the same name but different property types.
+		/// </exception>
 		public static T Create<T>()
 		{
 			Type typeOfT = typeof(T);
@@ -25,25 +48,28 @@ namespace Simpleverse.Repository.ChangeTracking
 			}
 
 			var assemblyBuilder = AssemblyBuilder.DefineDynamicAssembly(
-				new AssemblyName { Name = typeOfT.Name },
+				new AssemblyName { Name = $"{typeOfT.Name}_ProxyAssembly" }, // Provide a more descriptive assembly name
 				AssemblyBuilderAccess.Run
 			);
 
 			var moduleBuilder = assemblyBuilder.DefineDynamicModule(
-				nameof(ChangeProxyFactory) + "." + typeOfT.Name
+				$"{nameof(ChangeProxyFactory)}.{typeOfT.Name}_ProxyModule" // More descriptive module name
 			);
 
+			var typeName = $"{typeOfT.FullName}_ChangeProxy_{Guid.NewGuid()}"; // Ensure unique type name
 			var builder = moduleBuilder
 				.DefineType(
-					typeOfT.Name + "_" + Guid.NewGuid(),
+					typeName,
 					TypeAttributes.Public | TypeAttributes.Class
 				);
 
+			// Implement IChangeTrack and related helper methods/properties
 			var onChangeMethod = builder.AddIChangeTrackImplementation(typeOfT);
+			// Implement the target type T (interface or class properties)
 			builder.AddTargetTypeImplementation(typeOfT, onChangeMethod);
 
 #if NETSTANDARD2_0
-			var generatedType = typeBuilder.CreateTypeInfo().AsType();
+			var generatedType = builder.CreateTypeInfo().AsType();
 #else
 			var generatedType = builder.CreateType();
 #endif
@@ -83,9 +109,10 @@ namespace Simpleverse.Repository.ChangeTracking
 			emitter.Emit(OpCodes.Nop);
 			if (!typeOfT.IsInterface)
 			{
-				var parentConstructor = typeOfT.GetConstructors().FirstOrDefault(x => x.GetParameters().Length == 0);
+			var parentConstructor = typeOfT.GetConstructors(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+											   .FirstOrDefault(x => x.GetParameters().Length == 0);
 				if (parentConstructor == null)
-					throw new NotSupportedException("Class proxy type must have a parameterless constructor.");
+					throw new NotSupportedException($"Class proxy type '{typeOfT.FullName}' must have a parameterless constructor (public or private).");
 
 				emitter.Emit(OpCodes.Ldarg_0);
 				emitter.Emit(OpCodes.Call, parentConstructor);
@@ -218,31 +245,45 @@ namespace Simpleverse.Repository.ChangeTracking
 				.ToArray();
 
 			var duplicateProperties = properties
-				.Where(x => x.GroupBy(x => x.PropertyType).Count() > 1)
-				.SelectMany(x => x)
+				.Where(group => group.Select(p => p.PropertyType).Distinct().Count() > 1) // Check if properties with the same name have different types
+				.SelectMany(group => group)
 				.ToArray();
+
 			if (duplicateProperties.Any())
 			{
-				var ex = new NotSupportedException("Multiple properties with the same name are not supported");
-				ex.Data.Add("DuplicateProperties", duplicateProperties.Select(x => x.DeclaringType.Name + "." + x.Name));
+				var ex = new NotSupportedException(
+					"Multiple properties with the same name but different types across implemented interfaces are not supported. " +
+					"Ensure all properties with the same name in the interface hierarchy have the same property type."
+				);
+				ex.Data.Add(
+					"DuplicateProperties",
+					duplicateProperties.Select(p => $"{p.DeclaringType.FullName}.{p.Name} (Type: {p.PropertyType.FullName})").ToList()
+				);
 				throw ex;
 			}
 
-			return properties.Select(x => x.First());
+			// If a property is defined in multiple interfaces (with the same type), just take the first one.
+			return properties.Select(group => group.First());
 		}
 
 		private static IEnumerable<Type> ExtractInterfaces(Type type)
 		{
 			var interfaceTypes = new List<Type>();
+			// Get interfaces directly implemented by the current type
 			foreach (var typeOfInterface in type.GetInterfaces())
 			{
+				// Recursively call ExtractInterfaces for each direct interface
+				// to get interfaces it might inherit.
 				interfaceTypes.AddRange(ExtractInterfaces(typeOfInterface));
 			}
 
+			// If the type itself is an interface, add it to the list.
 			if (type.IsInterface)
 				interfaceTypes.Add(type);
 
-			return interfaceTypes;
+			// Using Distinct to ensure each interface type is listed only once,
+			// even if it's inherited multiple times through different paths.
+			return interfaceTypes.Distinct();
 		}
 
 		private static void AddInterfaceProxyProperty(this TypeBuilder typeBuilder, Type typeOfT, PropertyInfo sourceProperty, MethodInfo onChangeMethod)
